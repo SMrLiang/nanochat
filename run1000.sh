@@ -6,25 +6,54 @@
 
 # all the setup stuff
 export OMP_NUM_THREADS=1
-export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"
-mkdir -p $NANOCHAT_BASE_DIR
-command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
-[ -d ".venv" ] || uv venv
-uv sync --extra gpu
-source .venv/bin/activate
+
+# 激活 fp4 conda 环境
+source /root/miniconda3/bin/activate fp4
+source /root/paddlejob/share-storage/gpfs/system-public/liangyiheng/env.sh
+
+# Seed 支持
+export NANOCHAT_SEED="${NANOCHAT_SEED:-42}"
+echo "NANOCHAT_SEED is set to: $NANOCHAT_SEED"
+
+# export NANOCHAT_BASE_DIR="$HOME/.cache/nanochat"
+# 确保 NANOCHAT_BASE_DIR 正确设置（仅在未设置时使用默认值）
+if [ -z "$NANOCHAT_BASE_DIR" ]; then
+    export NANOCHAT_BASE_DIR="/root/paddlejob/share-storage/gpfs/system-public/liangyiheng/nanochat_cache"
+fi
+mkdir -p "$NANOCHAT_BASE_DIR"
+echo "NANOCHAT_BASE_DIR is set to: $NANOCHAT_BASE_DIR"
+export HF_DATASETS_CACHE="/root/paddlejob/share-storage/gpfs/system-public/liangyiheng/datasets"
+
+
+# command -v uv &> /dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
+# [ -d ".venv" ] || uv venv
+# uv sync --extra gpu
+# source .venv/bin/activate
+export WANDB_RUN="${WANDB_RUN:-baseline_d32_s${NANOCHAT_SEED}}"
+export WANDB_PROJECT="${WANDB_PROJECT:-nanochat_fp4_comparison}"
+export WANDB_MODE="offline"  # 离线缓存，训练后执行 wandb sync 上传
+
 if [ -z "$WANDB_RUN" ]; then
     WANDB_RUN=dummy
 fi
-python -m nanochat.report reset
-curl -L -o $NANOCHAT_BASE_DIR/identity_conversations.jsonl https://karpathy-public.s3.us-west-2.amazonaws.com/identity_conversations.jsonl
 
-# train tokenizer on ~4B characters and kick off download of the rest for pretraining
-python -m nanochat.dataset -n 16
-# start downloading the rest of the shards for a total of 1200 (see below why 1200)
-python -m nanochat.dataset -n 1200 &
-# todo: download the rest of it
-python -m scripts.tok_train --max-chars=4000000000 --vocab-size=65536
-python -m scripts.tok_eval
+# python -m nanochat.report reset
+# 仅在文件不存在时才下载，避免 SSL 问题
+if [ ! -f "$NANOCHAT_BASE_DIR/identity_conversations.jsonl" ]; then
+    curl -L --no-check-certificate -x http://agent.baidu.com:8891 \
+        -o $NANOCHAT_BASE_DIR/identity_conversations.jsonl \
+        https://karpathy-public.s3.us-west-2.amazonaws.com/identity_conversations.jsonl
+fi
+
+# # train tokenizer on ~4B characters and kick off download of the rest for pretraining
+# python -m nanochat.dataset -n 16
+# # start downloading the rest of the shards for a total of 1200 (see below why 1200)
+# python -m nanochat.dataset -n 1200 &
+# # todo: download the rest of it
+# if [ ! -d "$NANOCHAT_BASE_DIR/tokenizer" ]; then
+#     python -m scripts.tok_train --max-chars=4000000000 --vocab-size=65536
+#     python -m scripts.tok_eval
+# fi
 
 # Documenting my process for determining the hyperparameters for this run1000.sh script:
 # We want a budget of approx. $1000 ~= 41.6 hours of 8XH100 compute
@@ -72,19 +101,20 @@ python -m scripts.tok_eval
 
 # Number of processes/GPUs to use
 NPROC_PER_NODE=8
+MODEL_TAG="d32_seed${NANOCHAT_SEED}"
 
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- --depth=32 --target-param-data-ratio=20 --device-batch-size=8 --run=$WANDB_RUN
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_loss
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_eval
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_train -- --depth=32 --target-param-data-ratio=20 --device-batch-size=8 --model-tag=$MODEL_TAG --run=$WANDB_RUN
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_loss -- --model-tag=$MODEL_TAG
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.base_eval -- --model-tag=$MODEL_TAG
 
 # midtrain
 # NOTE: ensure that we use the same device_batch_size here as the base training script.
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.mid_train -- --device-batch-size=8 --run=$WANDB_RUN
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.chat_eval -- -i mid
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.mid_train -- --device-batch-size=8 --model-tag=$MODEL_TAG --run=$WANDB_RUN
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.chat_eval -- -i mid --model-tag=$MODEL_TAG
 
 # sft
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.chat_sft -- --run=$WANDB_RUN
-torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.chat_eval -- -i sft
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.chat_sft -- --model-tag=$MODEL_TAG --run=$WANDB_RUN
+torchrun --standalone --nproc_per_node=$NPROC_PER_NODE -m scripts.chat_eval -- -i sft --model-tag=$MODEL_TAG
 
 # generate final report
 python -m nanochat.report generate

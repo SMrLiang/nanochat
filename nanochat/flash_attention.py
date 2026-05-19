@@ -1,8 +1,10 @@
 """
-Unified Flash Attention interface with automatic FA3/SDPA switching.
+Unified Flash Attention interface with automatic FA3/FA4/SDPA switching.
 
 Exports `flash_attn` module that matches the FA3 API exactly, but falls back
-to PyTorch SDPA on non-Hopper GPUs, MPS, and CPU.
+to FA4 (Ampere+, sm80+) or PyTorch SDPA on older GPUs, MPS, and CPU.
+
+Priority: FA3 (sm90+) > FA4 (sm80+) > SDPA
 
 Usage (drop-in replacement for FA3):
     from nanochat.flash_attention import flash_attn
@@ -12,16 +14,21 @@ Usage (drop-in replacement for FA3):
 
     # Inference (with KV cache)
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
+
+Environment variables:
+    NANOCHAT_USE_SDPA=1: Force use SDPA fallback even if FA3/FA4 is available
+    NANOCHAT_USE_FA4=1:  Force use FA4 (skip FA3)
 """
 import torch
 import torch.nn.functional as F
+import os
 
 
 # =============================================================================
 # Detection: Try to load FA3 on Hopper+ GPUs
 # =============================================================================
 def _load_flash_attention_3():
-    """Try to load Flash Attention 3 (requires Hopper+ GPU)."""
+    """Try to load Flash Attention 3 (requires Hopper+ GPU, sm90+)."""
     if not torch.cuda.is_available():
         return None
     try:
@@ -36,21 +43,47 @@ def _load_flash_attention_3():
         return None
 
 
+def _load_flash_attention_4():
+    """Try to load Flash Attention 4 (requires Ampere+ GPU, sm80+).
+
+    FA4 package installs into flash_attn.cute (flash-attn-4 on PyPI).
+    """
+    if not torch.cuda.is_available():
+        return None
+    try:
+        major, _ = torch.cuda.get_device_capability()
+        if major < 8:  # Ampere is sm80
+            return None
+        from flash_attn.cute import flash_attn_func as _fa4_func
+        # Return a simple namespace so callers use the same .flash_attn_func API
+        from types import SimpleNamespace
+        return SimpleNamespace(flash_attn_func=_fa4_func)
+    except Exception:
+        return None
+
+
 _fa3 = _load_flash_attention_3()
 HAS_FA3 = _fa3 is not None
 
-# Override for testing: set to 'fa3', 'sdpa', or None (auto)
-_override_impl = None
+# FA4: only load if FA3 not available
+_fa4 = None if HAS_FA3 else _load_flash_attention_4()
+HAS_FA4 = _fa4 is not None
+
+# Override: NANOCHAT_USE_SDPA=1 forces SDPA, NANOCHAT_USE_FA4=1 skips FA3
+_env_sdpa = os.environ.get('NANOCHAT_USE_SDPA') == '1'
+_env_fa4  = os.environ.get('NANOCHAT_USE_FA4') == '1'
+_override_impl = 'sdpa' if _env_sdpa else ('fa4' if _env_fa4 else None)
 
 
-def _use_fa3():
-    """Determine whether to use FA3 based on availability and override."""
-    if _override_impl == 'fa3':
-        assert HAS_FA3, "Cannot override to FA3: not available on this hardware"
-        return True
-    if _override_impl == 'sdpa':
-        return False
-    return HAS_FA3  # auto
+def _get_impl():
+    """Return 'fa3', 'fa4', or 'sdpa'."""
+    if _override_impl in ('fa3', 'fa4', 'sdpa'):
+        return _override_impl
+    if HAS_FA3:
+        return 'fa3'
+    if HAS_FA4:
+        return 'fa4'
+    return 'sdpa'
 
 
 # =============================================================================
@@ -92,6 +125,13 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
 
+def _fa4_window(window_size):
+    """Convert FA3-style window_size (-1 = unlimited) to FA4-style (None = unlimited)."""
+    left  = None if window_size[0] < 0 else window_size[0]
+    right = None if window_size[1] < 0 else window_size[1]
+    return (left, right)
+
+
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
@@ -107,8 +147,12 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
     Returns:
         Output tensor of shape (B, T, H, D)
     """
-    if _use_fa3():
+    impl = _get_impl()
+    if impl == 'fa3':
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+    if impl == 'fa4':
+        out, _ = _fa4.flash_attn_func(q, k, v, causal=causal, window_size=_fa4_window(window_size))
+        return out
 
     # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)
     q = q.transpose(1, 2)
@@ -124,7 +168,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     """
     Flash Attention with KV cache for inference.
 
-    FA3 updates k_cache/v_cache in-place. Our SDPA fallback does the same.
+    FA3 updates k_cache/v_cache in-place. Our SDPA/FA4 fallback does the same.
 
     Args:
         q: Queries, shape (B, T_new, H, D)
@@ -137,7 +181,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     Returns:
         Output tensor of shape (B, T_new, H, D)
     """
-    if _use_fa3():
+    if _get_impl() == 'fa3':
         return _fa3.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
             causal=causal, window_size=window_size

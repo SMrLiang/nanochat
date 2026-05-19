@@ -27,6 +27,8 @@ from contextlib import nullcontext
 from nanochat.common import compute_init, compute_cleanup, print0, get_base_dir, DummyWandb, autodetect_device_type
 from nanochat.checkpoint_manager import save_checkpoint, load_model
 from nanochat.engine import Engine
+from nanochat.flash_attention import HAS_FA3, HAS_FA4
+from nanochat.quantization import replace_linear_layers, set_train_frac
 from tasks.gsm8k import GSM8K
 
 # -----------------------------------------------------------------------------
@@ -61,6 +63,14 @@ parser.add_argument("--init-lr-frac", type=float, default=0.05, help="initial LR
 parser.add_argument("--eval-every", type=int, default=60, help="evaluate pass@k every N steps")
 parser.add_argument("--eval-examples", type=int, default=400, help="number of examples for pass@k evaluation")
 parser.add_argument("--save-every", type=int, default=60, help="save checkpoint every N steps")
+# Quantization
+parser.add_argument("--quant-scheme", type=str, default="none", choices=["none", "quartet2", "scope", "nvidia"], help="quantization scheme for QAT")
+parser.add_argument("--quant-hadamard-dim", type=int, default=32, help="Hadamard matrix dimension")
+parser.add_argument("--quant-delayed-amax", action="store_true", default=False, help="use delayed amax scaling")
+parser.add_argument("--quant-four-over-six", action="store_true", default=False, help="use 4/6 quantization")
+parser.add_argument("--quant-grid-search", action="store_true", default=False, help="use grid search scaling")
+parser.add_argument("--quant-use-sr-backward", action="store_true", default=False, help="use SR backward pass")
+parser.add_argument("--quant-sr-to-eden-frac", type=float, default=0.0, help="fraction of training after which SR switches to EDEN")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -76,8 +86,39 @@ autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=ptdtype) if dev
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-rl", name=args.run, config=user_config)
 
+# Flash Attention status
+if HAS_FA3:
+    print0("✓ Using Flash Attention 3 (Hopper GPU detected), efficient, new and awesome.")
+elif HAS_FA4:
+    print0("✓ Using Flash Attention 4 (Ampere+ GPU detected).")
+else:
+    print0("!" * 80)
+    print0("WARNING: Flash Attention 3/4 not available, using PyTorch SDPA fallback")
+
 # Init model and tokenizer
 model, tokenizer, meta = load_model(args.source, device, phase="eval", model_tag=args.model_tag, step=args.model_step)
+
+# QAT: replace attn/mlp Linear layers with quantized counterparts.
+# Must happen after model load (weights initialized) and before training starts.
+# chat_rl uses fwd-only quantization (disable_backward_quant=True).
+if args.quant_scheme != "none":
+    quant_kwargs = dict(
+        delayed_amax=args.quant_delayed_amax,
+        four_over_six=args.quant_four_over_six,
+        grid_search=args.quant_grid_search,
+        use_sr_backward=args.quant_use_sr_backward,
+        sr_to_eden_frac=args.quant_sr_to_eden_frac,
+    )
+    replace_linear_layers(
+        model, args.quant_scheme,
+        disable_forward_quant=False,
+        disable_backward_quant=True,
+        hadamard_dim=args.quant_hadamard_dim,
+        **quant_kwargs,
+    )
+else:
+    quant_kwargs = {}
+
 engine = Engine(model, tokenizer) # for sampling rollouts
 
 # -----------------------------------------------------------------------------
@@ -228,6 +269,9 @@ print0(f"Calculated examples per rank: {examples_per_rank}")
 # Kick off the training loop
 batch_iterator = get_batch()
 for step in range(num_steps):
+
+    # update SR→EDEN switching fraction (must happen before forward pass)
+    set_train_frac(args.quant_scheme, step / num_steps)
 
     # Evaluate the model once in a while and log to wandb
     if step % args.eval_every == 0:

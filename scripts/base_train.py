@@ -27,7 +27,8 @@ from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
-from nanochat.flash_attention import HAS_FA3
+from nanochat.flash_attention import HAS_FA3, HAS_FA4
+from nanochat.quantization import replace_linear_layers, set_train_frac
 from scripts.base_eval import evaluate_model
 print_banner()
 
@@ -71,6 +72,14 @@ parser.add_argument("--sample-every", type=int, default=2000, help="sample from 
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
+# Quantization
+parser.add_argument("--quant-scheme", type=str, default="none", choices=["none", "quartet2", "scope", "nvidia"], help="quantization scheme for QAT")
+parser.add_argument("--quant-hadamard-dim", type=int, default=32, help="Hadamard matrix dimension")
+parser.add_argument("--quant-delayed-amax", action="store_true", default=False, help="use delayed amax scaling")
+parser.add_argument("--quant-four-over-six", action="store_true", default=False, help="use 4/6 quantization")
+parser.add_argument("--quant-grid-search", action="store_true", default=False, help="use grid search scaling")
+parser.add_argument("--quant-use-sr-backward", action="store_true", default=False, help="use SR backward pass")
+parser.add_argument("--quant-sr-to-eden-frac", type=float, default=0.0, help="fraction of training after which SR switches to EDEN")
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
@@ -96,10 +105,12 @@ wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", 
 # Flash Attention status
 if HAS_FA3:
     print0("✓ Using Flash Attention 3 (Hopper GPU detected), efficient, new and awesome.")
+elif HAS_FA4:
+    print0("✓ Using Flash Attention 4 (Ampere+ GPU detected).")
 else:
     print0("!" * 80)
-    print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
-    print0("WARNING: Training will be less efficient without FA3")
+    print0("WARNING: Flash Attention 3/4 not available, using PyTorch SDPA fallback")
+    print0("WARNING: Training will be less efficient without FA3/FA4")
     if args.window_pattern != "L":
         print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
         print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
@@ -177,6 +188,27 @@ if resuming:
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
+
+# QAT: replace attn/mlp Linear layers with quantized counterparts.
+# Must happen after init_weights() (weights initialized) and before torch.compile().
+# base_train uses full fwd+bwd quantization (disable_backward_quant=False).
+if args.quant_scheme != "none":
+    quant_kwargs = dict(
+        delayed_amax=args.quant_delayed_amax,
+        four_over_six=args.quant_four_over_six,
+        grid_search=args.quant_grid_search,
+        use_sr_backward=args.quant_use_sr_backward,
+        sr_to_eden_frac=args.quant_sr_to_eden_frac,
+    )
+    replace_linear_layers(
+        model, args.quant_scheme,
+        disable_forward_quant=False,
+        disable_backward_quant=False,
+        hadamard_dim=args.quant_hadamard_dim,
+        **quant_kwargs,
+    )
+else:
+    quant_kwargs = {}
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
@@ -365,6 +397,8 @@ while True:
 
     # -------------------------------------------------------------------------
     # single training step
+    # update SR→EDEN switching fraction (must happen before forward pass)
+    set_train_frac(args.quant_scheme, step / num_iterations)
     # evaluate the gradient
     synchronize()
     t0 = time.time()

@@ -22,6 +22,8 @@ from nanochat.common import compute_init, compute_cleanup, get_base_dir, print0,
 from nanochat.checkpoint_manager import load_model
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.engine import Engine
+from nanochat.flash_attention import HAS_FA3, HAS_FA4
+from nanochat.quantization import replace_linear_layers, set_train_frac
 from scripts.chat_eval import run_chat_eval
 
 from tasks.common import TaskMixture
@@ -60,6 +62,14 @@ parser.add_argument("--eval-every", type=int, default=100, help="evaluate val lo
 parser.add_argument("--eval-steps", type=int, default=100, help="number of batches for val loss evaluation")
 parser.add_argument("--eval-metrics-every", type=int, default=200, help="evaluate accuracy metrics every N steps")
 parser.add_argument("--eval-metrics-max-problems", type=int, default=1024, help="max problems per metric evaluation")
+# Quantization
+parser.add_argument("--quant-scheme", type=str, default="none", choices=["none", "quartet2", "scope", "nvidia"], help="quantization scheme for QAT")
+parser.add_argument("--quant-hadamard-dim", type=int, default=32, help="Hadamard matrix dimension")
+parser.add_argument("--quant-delayed-amax", action="store_true", default=False, help="use delayed amax scaling")
+parser.add_argument("--quant-four-over-six", action="store_true", default=False, help="use 4/6 quantization")
+parser.add_argument("--quant-grid-search", action="store_true", default=False, help="use grid search scaling")
+parser.add_argument("--quant-use-sr-backward", action="store_true", default=False, help="use SR backward pass")
+parser.add_argument("--quant-sr-to-eden-frac", type=float, default=0.0, help="fraction of training after which SR switches to EDEN")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -75,9 +85,40 @@ autocast_ctx = torch.amp.autocast(device_type=device_type, dtype=ptdtype) if dev
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-sft", name=args.run, config=user_config, save_code=True)
 
+# Flash Attention status
+if HAS_FA3:
+    print0("✓ Using Flash Attention 3 (Hopper GPU detected), efficient, new and awesome.")
+elif HAS_FA4:
+    print0("✓ Using Flash Attention 4 (Ampere+ GPU detected).")
+else:
+    print0("!" * 80)
+    print0("WARNING: Flash Attention 3/4 not available, using PyTorch SDPA fallback")
+
 # Load the model and tokenizer
 model, tokenizer, meta = load_model(args.source, device, phase="train", model_tag=args.model_tag, step=args.model_step)
 orig_model = model # original, uncompiled model
+
+# QAT: replace attn/mlp Linear layers with quantized counterparts.
+# Must happen after model load (weights initialized) and before training starts.
+# chat_sft uses fwd-only quantization (disable_backward_quant=True).
+if args.quant_scheme != "none":
+    quant_kwargs = dict(
+        delayed_amax=args.quant_delayed_amax,
+        four_over_six=args.quant_four_over_six,
+        grid_search=args.quant_grid_search,
+        use_sr_backward=args.quant_use_sr_backward,
+        sr_to_eden_frac=args.quant_sr_to_eden_frac,
+    )
+    replace_linear_layers(
+        model, args.quant_scheme,
+        disable_forward_quant=False,
+        disable_backward_quant=True,
+        hadamard_dim=args.quant_hadamard_dim,
+        **quant_kwargs,
+    )
+else:
+    quant_kwargs = {}
+
 # model = torch.compile(model, dynamic=True) # doesn't work super well because of variable lengths of inputs
 engine = Engine(model, tokenizer) # will be used for inline model evaluation only
 
@@ -214,6 +255,9 @@ for step in range(num_iterations):
 
     if last_step:
         break
+
+    # update SR→EDEN switching fraction (must happen before forward pass)
+    set_train_frac(args.quant_scheme, step / num_iterations)
 
     # evaluate the gradient
     num_tokens = torch.tensor(0, device=device) # the number of "active" tokens of supervision seen

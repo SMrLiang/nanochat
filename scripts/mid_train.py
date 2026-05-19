@@ -23,6 +23,9 @@ from nanochat.loss_eval import evaluate_bpb
 from nanochat.checkpoint_manager import load_model
 import torch.distributed as dist
 
+from nanochat.flash_attention import HAS_FA3, HAS_FA4
+from nanochat.quantization import replace_linear_layers, set_train_frac
+
 from tasks.common import TaskMixture
 from tasks.gsm8k import GSM8K
 from tasks.mmlu import MMLU
@@ -58,6 +61,14 @@ parser.add_argument("--eval-every", type=int, default=150, help="evaluate val bp
 parser.add_argument("--eval-tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
 # Output
 parser.add_argument("--dry-run", action="store_true", help="log to wandb but skip checkpoints/report")
+# Quantization
+parser.add_argument("--quant-scheme", type=str, default="none", choices=["none", "quartet2", "scope", "nvidia"], help="quantization scheme for QAT")
+parser.add_argument("--quant-hadamard-dim", type=int, default=32, help="Hadamard matrix dimension")
+parser.add_argument("--quant-delayed-amax", action="store_true", default=False, help="use delayed amax scaling")
+parser.add_argument("--quant-four-over-six", action="store_true", default=False, help="use 4/6 quantization")
+parser.add_argument("--quant-grid-search", action="store_true", default=False, help="use grid search scaling")
+parser.add_argument("--quant-use-sr-backward", action="store_true", default=False, help="use SR backward pass")
+parser.add_argument("--quant-sr-to-eden-frac", type=float, default=0.0, help="fraction of training after which SR switches to EDEN")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -75,12 +86,43 @@ get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else l
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat-mid", name=args.run, config=user_config)
 
+# Flash Attention status
+if HAS_FA3:
+    print0("✓ Using Flash Attention 3 (Hopper GPU detected), efficient, new and awesome.")
+elif HAS_FA4:
+    print0("✓ Using Flash Attention 4 (Ampere+ GPU detected).")
+else:
+    print0("!" * 80)
+    print0("WARNING: Flash Attention 3/4 not available, using PyTorch SDPA fallback")
+
 # Load the model and tokenizer
 model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
 pretrain_batch_size = meta.get("device_batch_size", None)
 if pretrain_batch_size is not None and args.device_batch_size > pretrain_batch_size:
     print0(f"FOOTGUN WARNING: base model training used device_batch_size {pretrain_batch_size}, did you pass in a good --device-batch-size to this script?")
 orig_model = model
+
+# QAT: replace attn/mlp Linear layers with quantized counterparts.
+# Must happen after model load (weights initialized) and before torch.compile().
+# mid_train uses fwd-only quantization (disable_backward_quant=True).
+if args.quant_scheme != "none":
+    quant_kwargs = dict(
+        delayed_amax=args.quant_delayed_amax,
+        four_over_six=args.quant_four_over_six,
+        grid_search=args.quant_grid_search,
+        use_sr_backward=args.quant_use_sr_backward,
+        sr_to_eden_frac=args.quant_sr_to_eden_frac,
+    )
+    replace_linear_layers(
+        model, args.quant_scheme,
+        disable_forward_quant=False,
+        disable_backward_quant=True,
+        hadamard_dim=args.quant_hadamard_dim,
+        **quant_kwargs,
+    )
+else:
+    quant_kwargs = {}
+
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
@@ -295,6 +337,8 @@ while True:
 
     # -------------------------------------------------------------------------
     # single training step
+    # update SR→EDEN switching fraction (must happen before forward pass)
+    set_train_frac(args.quant_scheme, approx_progress)
     # evaluate the gradient
     synchronize()
     t0 = time.time()

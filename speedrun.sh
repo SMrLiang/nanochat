@@ -22,6 +22,7 @@ export OMP_NUM_THREADS=1
 
 # 激活 quartet conda 环境
 source /root/miniconda3/bin/activate fp4
+source /root/paddlejob/share-storage/gpfs/system-public/liangyiheng/env.sh
 
 # Seed 支持：通过环境变量 NANOCHAT_SEED 控制随机种子（默认 42）
 export NANOCHAT_SEED="${NANOCHAT_SEED:-42}"
@@ -67,7 +68,7 @@ export WANDB_PROJECT="${WANDB_PROJECT:-nanochat_fp4_comparison}"
 # During the course of the run, we will be writing markdown reports to the report/
 # directory in the base dir. This command clears it out and writes a header section
 # with a bunch of system info and a timestamp that marks the start of the run.
-# python -m nanochat.report reset
+python -m nanochat.report reset
 
 # -----------------------------------------------------------------------------
 # Tokenizer
